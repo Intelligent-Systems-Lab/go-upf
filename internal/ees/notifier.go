@@ -84,6 +84,14 @@ type NotificationItem struct {
 
 // Notify converts a set of UsageMeasures into a POST request per TS 29.564.
 func (notifier *Notifier) Notify(subscription *Subscription, measures []UsageMeasures) error {
+	return notifier.NotifyContext(context.Background(), subscription, measures)
+}
+
+func (notifier *Notifier) NotifyContext(
+	parent context.Context,
+	subscription *Subscription,
+	measures []UsageMeasures,
+) error {
 	if subscription == nil {
 		return fmt.Errorf("notify: subscription is nil")
 	}
@@ -155,7 +163,7 @@ func (notifier *Notifier) Notify(subscription *Subscription, measures []UsageMea
 	}
 
 	// Context with timeout for the request lifecycle.
-	ctx, cancel := context.WithTimeout(context.Background(), notifier.requestTimeout)
+	ctx, cancel := context.WithTimeout(parent, notifier.requestTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, subscription.NotifURI, bytes.NewReader(bodyBytes))
@@ -187,8 +195,7 @@ func (notifier *Notifier) Notify(subscription *Subscription, measures []UsageMea
 		}
 	}()
 
-	// Accept any 2xx as success.
-	if resp.StatusCode/100 != 2 {
+	if resp.StatusCode != http.StatusNoContent {
 		// Best-effort small response read for logging; avoid large buffers.
 		var snippet string
 		limit := notifier.maxResponseBodyLen
@@ -212,7 +219,7 @@ func (notifier *Notifier) Notify(subscription *Subscription, measures []UsageMea
 			zap.Int("items", len(payload.NotificationItems)),
 			zap.String("response", snippet),
 		)
-		return fmt.Errorf("notify: non-2xx response: %s", resp.Status)
+		return fmt.Errorf("notify: unexpected response status: %s", resp.Status)
 	}
 
 	// Success log (compact, with essential identifiers).

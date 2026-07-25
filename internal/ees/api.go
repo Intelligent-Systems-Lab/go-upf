@@ -17,6 +17,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -29,7 +31,14 @@ type Server struct {
 	subscriptionStore *SubscriptionStore
 	aggregator        *Aggregator
 	logger            *zap.Logger
-	pseudoDriver      *PseudoDriver // optional: for warm-start historical data replay
+	replayer          SubscriptionReplayer
+	defaultPeriod     time.Duration
+}
+
+type SubscriptionReplayer interface {
+	Start(*Subscription) error
+	Stop(string)
+	Close()
 }
 
 // NewServer constructs a Server.
@@ -39,13 +48,51 @@ func NewServer(
 	logger *zap.Logger,
 	pseudoDriver *PseudoDriver,
 ) *Server {
+	var replayer SubscriptionReplayer
+	if pseudoDriver != nil {
+		replayer = legacyPseudoReplayer{driver: pseudoDriver}
+	}
+	defaultPeriod := 10 * time.Second
+	if aggregator != nil && aggregator.reportPeriod > 0 {
+		defaultPeriod = aggregator.reportPeriod
+	}
 	return &Server{
 		subscriptionStore: store,
 		aggregator:        aggregator,
 		logger:            logger,
-		pseudoDriver:      pseudoDriver,
+		replayer:          replayer,
+		defaultPeriod:     defaultPeriod,
 	}
 }
+
+func NewStandaloneServer(
+	store *SubscriptionStore,
+	logger *zap.Logger,
+	replayer SubscriptionReplayer,
+	defaultPeriod time.Duration,
+) *Server {
+	if defaultPeriod <= 0 {
+		defaultPeriod = 10 * time.Second
+	}
+	return &Server{
+		subscriptionStore: store,
+		logger:            logger,
+		replayer:          replayer,
+		defaultPeriod:     defaultPeriod,
+	}
+}
+
+type legacyPseudoReplayer struct {
+	driver *PseudoDriver
+}
+
+func (r legacyPseudoReplayer) Start(subscription *Subscription) error {
+	go r.driver.LoadAndReplay(subscription)
+	return nil
+}
+
+func (legacyPseudoReplayer) Stop(string) {}
+func (legacyPseudoReplayer) Close()      {}
 
 // Routes registers handlers into the given mux.
 func (server *Server) Routes(mux *http.ServeMux) {
@@ -53,15 +100,18 @@ func (server *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/nupf-ee/v1/ee-subscriptions/", server.handleDeleteSubscriptionByID) // DELETE /.../{id}
 }
 
-// Serve starts an HTTP server on the given listen address.
-func (server *Server) Serve(listenAddress string) error {
+func (server *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	server.Routes(mux)
+	return mux
+}
 
+// Serve starts an HTTP server on the given listen address.
+func (server *Server) Serve(listenAddress string) error {
 	server.logger.Info("ees api server listening", zap.String("listenAddr", listenAddress))
 	httpServer := &http.Server{
 		Addr:              listenAddress,
-		Handler:           mux,
+		Handler:           server.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	return httpServer.ListenAndServe()
@@ -82,8 +132,14 @@ type UpfEventSubscription struct {
 	EventReportingMode  UpfEventMode `json:"eventReportingMode"`
 
 	// Targeting: choose one
-	UeIPAddress string `json:"ueIpAddress,omitempty"`
-	AnyUE       bool   `json:"anyUe,omitempty"`
+	UEIPAddress *IPAddr `json:"ueIpAddress,omitempty"`
+	AnyUE       bool    `json:"anyUe,omitempty"`
+}
+
+type IPAddr struct {
+	IPv4Addr   string `json:"ipv4Addr,omitempty"`
+	IPv6Addr   string `json:"ipv6Addr,omitempty"`
+	IPv6Prefix string `json:"ipv6Prefix,omitempty"`
 }
 
 type UpfEvent struct {
@@ -99,8 +155,8 @@ type UpfEvent struct {
 }
 
 type UpfEventMode struct {
-	Trigger      string `json:"trigger"`                // "PERIODIC" | "ONE_TIME"
-	ReportPeriod int    `json:"reportPeriod,omitempty"` // Seconds
+	Trigger   string `json:"trigger"`             // "PERIODIC" | "ONE_TIME"
+	RepPeriod int    `json:"repPeriod,omitempty"` // Seconds
 }
 
 type createSubscriptionResponse struct {
@@ -119,8 +175,14 @@ func (server *Server) handleCreateSubscription(w http.ResponseWriter, r *http.Re
 	}
 
 	var inboundRequest createSubscriptionRequest
-	if err := json.NewDecoder(r.Body).Decode(&inboundRequest); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&inboundRequest); err != nil {
 		http.Error(w, fmt.Sprintf("invalid json: %v", err), http.StatusBadRequest)
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		http.Error(w, "invalid json: trailing content", http.StatusBadRequest)
 		return
 	}
 
@@ -140,18 +202,26 @@ func (server *Server) handleCreateSubscription(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Pseudo driver: replay historical data as warm start
-	if server.pseudoDriver != nil {
-		// Retrieve the stored subscription (with ID assigned) for the pseudo driver
+	if server.replayer != nil {
 		if storedSub, found := server.subscriptionStore.GetSubscription(subscriptionID); found {
-			go server.pseudoDriver.LoadAndReplay(storedSub)
+			if err := server.replayer.Start(storedSub); err != nil {
+				if deleteErr := server.subscriptionStore.DeleteSubscription(subscriptionID); deleteErr != nil {
+					server.logger.Warn(
+						"rollback subscription after replay start failure",
+						zap.String("subscriptionId", subscriptionID),
+						zap.Error(deleteErr),
+					)
+				}
+				http.Error(w, "start subscription replay failed", http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 
 	// On-demand mode: trigger immediate report
 	if subscriptionCandidate.Mode == ModeOnDemand {
 		go func() {
-			if server.pseudoDriver == nil {
+			if server.replayer == nil {
 				if _, tickErr := server.aggregator.TickOnce(context.Background()); tickErr != nil {
 					server.logger.Warn("ees on-demand immediate tick failed",
 						zap.String("subscriptionId", subscriptionID),
@@ -190,12 +260,16 @@ func (server *Server) handleCreateSubscription(w http.ResponseWriter, r *http.Re
 			EventNotifyURI:      subscriptionCandidate.NotifURI,
 			NotifyCorrelationID: subscriptionCandidate.NotifyCorrelationID,
 			EventReportingMode: UpfEventMode{
-				Trigger:      inboundRequest.Subscription.EventReportingMode.Trigger,
-				ReportPeriod: subscriptionCandidate.PeriodSec,
+				Trigger:   inboundRequest.Subscription.EventReportingMode.Trigger,
+				RepPeriod: subscriptionCandidate.PeriodSec,
 			},
-			AnyUE:       subscriptionCandidate.Target.AnyUE,
-			UeIPAddress: subscriptionCandidate.Target.UeIPAddress,
+			AnyUE: subscriptionCandidate.Target.AnyUE,
 		},
+	}
+	if subscriptionCandidate.Target.UeIPAddress != "" {
+		response.Subscription.UEIPAddress = &IPAddr{
+			IPv4Addr: subscriptionCandidate.Target.UeIPAddress,
+		}
 	}
 
 	if err := json.NewEncoder(w).Encode(response); err != nil {
@@ -227,6 +301,9 @@ func (server *Server) handleDeleteSubscriptionByID(w http.ResponseWriter, r *htt
 		return
 	}
 
+	if server.replayer != nil {
+		server.replayer.Stop(subscriptionID)
+	}
 	if err := server.subscriptionStore.DeleteSubscription(subscriptionID); err != nil {
 		server.logger.Error("delete subscription store failed", zap.Error(err))
 	}
@@ -339,11 +416,11 @@ func (server *Server) validateAndBuildSubscription(req createSubscriptionRequest
 		return nil, fmt.Errorf("not supported yet: trigger %s", sub.EventReportingMode.Trigger)
 	}
 
-	periodSec := sub.EventReportingMode.ReportPeriod
+	periodSec := sub.EventReportingMode.RepPeriod
 	if periodSec <= 0 {
 		// Fallback for periodic if not specified
 		if chosenMode == ModePeriodic {
-			periodSec = int(server.aggregator.reportPeriod / time.Second)
+			periodSec = int(server.defaultPeriod / time.Second)
 			if periodSec <= 0 {
 				periodSec = 10
 			}
@@ -351,7 +428,7 @@ func (server *Server) validateAndBuildSubscription(req createSubscriptionRequest
 	}
 
 	// Validate period against URR measurement period (if available)
-	if chosenMode == ModePeriodic && server.aggregator.perioServer != nil {
+	if chosenMode == ModePeriodic && server.aggregator != nil && server.aggregator.perioServer != nil {
 		// Try to get URR 2 period from perio.Server
 		urrPeriod := server.aggregator.perioServer.GetAnyURRPeriod(2)
 		if urrPeriod > 0 {
@@ -389,14 +466,19 @@ func (server *Server) validateAndBuildSubscription(req createSubscriptionRequest
 	// Must verify one of ueIpAddress or anyUe=true is present.
 	target := TargetScope{}
 	if sub.AnyUE {
-		if sub.UeIPAddress != "" {
+		if sub.UEIPAddress != nil {
 			return nil, fmt.Errorf("invalid targeting: cannot specify both anyUe and ueIpAddress")
 		}
 		target.AnyUE = true
-	} else if sub.UeIPAddress != "" {
-		target.UeIPAddress = sub.UeIPAddress
+	} else if sub.UEIPAddress != nil && sub.UEIPAddress.IPv4Addr != "" &&
+		sub.UEIPAddress.IPv6Addr == "" && sub.UEIPAddress.IPv6Prefix == "" {
+		ipv4 := net.ParseIP(sub.UEIPAddress.IPv4Addr)
+		if ipv4 == nil || ipv4.To4() == nil {
+			return nil, fmt.Errorf("invalid ueIpAddress.ipv4Addr")
+		}
+		target.UeIPAddress = ipv4.To4().String()
 	} else {
-		return nil, fmt.Errorf("missing target: must specify either anyUe=true or provide ueIpAddress")
+		return nil, fmt.Errorf("missing or unsupported target: provide anyUe=true or an IPv4 ueIpAddress")
 	}
 
 	// Build subscription object.
@@ -445,7 +527,7 @@ curl -X POST http://127.0.0.1:8088/nupf-ee/v1/ee-subscriptions \
       }],
       "eventNotifyUri": "http://127.0.0.1:9000/callback",
       "notifyCorrelationId": "corr-session-001",
-      "eventReportingMode": {"trigger": "PERIODIC", "reportPeriod": 30},
+      "eventReportingMode": {"trigger": "PERIODIC", "repPeriod": 30},
       "anyUe": true
     }
   }'
@@ -463,7 +545,7 @@ curl -X POST http://127.0.0.1:8088/nupf-ee/v1/ee-subscriptions \
       "eventNotifyUri": "http://127.0.0.1:9000/callback",
       "notifyCorrelationId": "corr-ue-001",
       "eventReportingMode": {"trigger": "ONE_TIME"},
-      "ueIpAddress": "10.10.0.1"
+      "ueIpAddress": {"ipv4Addr": "10.10.0.1"}
     }
   }'
 */
