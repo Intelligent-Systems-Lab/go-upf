@@ -19,12 +19,13 @@ type Gtp5gLink struct {
 	rtconn *nl.Conn
 	client *nl.Client
 	link   *gtp5gnl.Link
+	name   string
 	conn   *net.UDPConn
 	f      *os.File
 	log    *logrus.Entry
 }
 
-func OpenGtp5gLink(mux *nl.Mux, addr string, mtu uint32, log *logrus.Entry) (*Gtp5gLink, error) {
+func OpenGtp5gLink(mux *nl.Mux, addr, ifName string, mtu uint32, log *logrus.Entry) (*Gtp5gLink, error) {
 	g := &Gtp5gLink{
 		log: log,
 	}
@@ -89,17 +90,21 @@ func OpenGtp5gLink(mux *nl.Mux, addr string, mtu uint32, log *logrus.Entry) (*Gt
 		})
 	}
 
-	err = rtnllink.Create(g.client, "upfgtp", attrs...)
+	if ifName == "" {
+		ifName = "upfgtp"
+	}
+	err = rtnllink.Create(g.client, ifName, attrs...)
 	if err != nil {
 		g.Close()
 		return nil, errors.Wrap(err, "create")
 	}
-	err = rtnllink.Up(g.client, "upfgtp")
+	g.name = ifName
+	err = rtnllink.Up(g.client, ifName)
 	if err != nil {
 		g.Close()
 		return nil, errors.Wrap(err, "up")
 	}
-	link, err := gtp5gnl.GetLink("upfgtp")
+	link, err := gtp5gnl.GetLink(ifName)
 	if err != nil {
 		g.Close()
 		return nil, errors.Wrap(err, "get link")
@@ -121,8 +126,8 @@ func (g *Gtp5gLink) Close() {
 			g.log.Warnf("conn close err: %+v", err)
 		}
 	}
-	if g.link != nil {
-		err := rtnllink.Remove(g.client, "upfgtp")
+	if g.name != "" {
+		err := rtnllink.Remove(g.client, g.name)
 		if err != nil {
 			g.log.Warnf("rtnllink remove err: %+v", err)
 		}

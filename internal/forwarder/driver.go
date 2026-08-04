@@ -49,9 +49,11 @@ func NewDriver(wg *sync.WaitGroup, cfg *factory.Config) (Driver, error) {
 	logger.MainLog.Infof("starting Gtpu Forwarder [%s]", cfgGtpu.Forwarder)
 	if cfgGtpu.Forwarder == "gtp5g" {
 		var gtpuAddr string
+		var ifName string
 		var mtu uint32
 		for _, ifInfo := range cfgGtpu.IfList {
 			mtu = ifInfo.MTU
+			ifName = ifInfo.IfName
 			gtpuAddr = fmt.Sprintf("%s:%d", ifInfo.Addr, factory.UpfGtpDefaultPort)
 			logger.MainLog.Infof("GTP Address: %q", gtpuAddr)
 			break
@@ -59,7 +61,7 @@ func NewDriver(wg *sync.WaitGroup, cfg *factory.Config) (Driver, error) {
 		if gtpuAddr == "" {
 			return nil, errors.Errorf("not found GTP address")
 		}
-		driver, err := OpenGtp5g(wg, gtpuAddr, mtu)
+		driver, err := OpenGtp5g(wg, gtpuAddr, ifName, mtu)
 		if err != nil {
 			return nil, errors.Wrap(err, "open Gtp5g")
 		}
