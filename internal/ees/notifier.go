@@ -118,9 +118,9 @@ func (notifier *Notifier) NotifyContext(
 			// Conditionally add Volume Measurement
 			if subscription.HasMeasurementType(MeasureVolume) {
 				measurement.VolumeMeasurement = &VolumeMeasurement{
-					TotalVolume:      m.ULBytesDelta + m.DLBytesDelta,
-					UlVolume:         m.ULBytesDelta,
-					DlVolume:         m.DLBytesDelta,
+					TotalVolume:      formatTrafficVolume(m.ULBytesDelta + m.DLBytesDelta),
+					UlVolume:         formatTrafficVolume(m.ULBytesDelta),
+					DlVolume:         formatTrafficVolume(m.DLBytesDelta),
 					TotalNbOfPackets: m.ULPacketsDelta + m.DLPacketsDelta,
 					UlNbOfPackets:    m.ULPacketsDelta,
 					DlNbOfPackets:    m.DLPacketsDelta,

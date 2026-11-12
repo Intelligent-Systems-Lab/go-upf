@@ -3,7 +3,10 @@
 
 package ees
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
 
 // EventType enumerates EES event IDs supported by the UPF.
 // MVP only: USER_DATA_USAGE_MEASURES.
@@ -35,11 +38,17 @@ type FlowInformation struct {
 	FlowDirection   string `json:"flowDirection,omitempty"`   // UPLINK, DOWNLINK, BIDIRECTIONAL
 }
 
+// formatTrafficVolume renders a byte count as a TS 29.571 TrafficVolume string
+// (bytes with the "B" unit, no unit conversion).
+func formatTrafficVolume(bytes uint64) string {
+	return strconv.FormatUint(bytes, 10) + " B"
+}
+
 // VolumeMeasurement per TS 29.564 schema.
 type VolumeMeasurement struct {
-	TotalVolume      uint64 `json:"totalVolume,omitempty"`
-	UlVolume         uint64 `json:"ulVolume,omitempty"`
-	DlVolume         uint64 `json:"dlVolume,omitempty"`
+	TotalVolume      string `json:"totalVolume,omitempty"` // TrafficVolume, e.g. "13000 B"
+	UlVolume         string `json:"ulVolume,omitempty"`    // TrafficVolume
+	DlVolume         string `json:"dlVolume,omitempty"`    // TrafficVolume
 	TotalNbOfPackets uint64 `json:"totalNbOfPackets,omitempty"`
 	UlNbOfPackets    uint64 `json:"ulNbOfPackets,omitempty"`
 	DlNbOfPackets    uint64 `json:"dlNbOfPackets,omitempty"`
